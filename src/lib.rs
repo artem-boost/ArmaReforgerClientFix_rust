@@ -1,8 +1,8 @@
 #![allow(non_snake_case)]
 use std::{
     ffi::{c_void, CStr, CString},
-    fs::OpenOptions,
-    io::Write,
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Write},
     ptr,
     sync::{Mutex, OnceLock},
 };
@@ -15,17 +15,71 @@ use winapi::{
         libloaderapi::GetModuleHandleA,
         memoryapi::VirtualQuery,
         winnt::{DLL_PROCESS_ATTACH, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ},
+        winuser::{MessageBoxA, MB_ICONERROR, MB_OK},
     },
 };
 
 // =========================================================================
-// 1. Потокобезопасное логирование в файл
+// 1. Отображение ошибок Windows MessageBox
+// =========================================================================
+
+fn show_error_popup(title: &str, message: &str) {
+    if let (Ok(c_title), Ok(c_msg)) = (CString::new(title), CString::new(message)) {
+        unsafe {
+            MessageBoxA(
+                ptr::null_mut(),
+                c_msg.as_ptr(),
+                c_title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
+// =========================================================================
+// 2. Валидатор URL адреса
+// =========================================================================
+
+fn is_valid_url(url: &str) -> bool {
+    let trimmed = url.trim();
+
+    // Проверяем протокол
+    let scheme_end = if trimmed.starts_with("http://") {
+        7
+    } else if trimmed.starts_with("https://") {
+        8
+    } else {
+        return false;
+    };
+
+    let rest = &trimmed[scheme_end..];
+    if rest.is_empty() {
+        return false;
+    }
+
+    // Извлекаем хост (до первого '/'), проверяем отсутствие пробелов и пустоты
+    let host_part = rest.split('/').next().unwrap_or("");
+    if host_part.is_empty() || host_part.contains(' ') {
+        return false;
+    }
+
+    true
+}
+
+// =========================================================================
+// 3. Потокобезопасное логирование в файл (с очисткой при старте)
 // =========================================================================
 
 static LOG_MUTEX: Mutex<()> = Mutex::new(());
+static LOG_INITIALIZED: OnceLock<()> = OnceLock::new();
 
 fn log_to_file(msg: &str) {
     if let Ok(_guard) = LOG_MUTEX.lock() {
+        if LOG_INITIALIZED.get().is_none() {
+            let _ = LOG_INITIALIZED.set(());
+            let _ = File::create("arma_fix.log");
+        }
+
         if let Ok(mut file) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -45,7 +99,55 @@ macro_rules! log {
 }
 
 // =========================================================================
-// 2. Типы и Константы Libcurl
+// 4. Чтение и валидация конфигурации из ArmaClientFix.txt
+// =========================================================================
+
+fn get_target_url() -> &'static str {
+    static TARGET_URL: OnceLock<String> = OnceLock::new();
+    TARGET_URL.get_or_init(|| {
+        let config_path = "ArmaClientFix.txt";
+        let default_url = "http://localhost:6122";
+
+        if let Ok(file) = File::open(config_path) {
+            let mut reader = BufReader::new(file);
+            let mut first_line = String::new();
+            if reader.read_line(&mut first_line).is_ok() {
+                let trimmed = first_line.trim().trim_end_matches('/').to_string();
+
+                if is_valid_url(&trimmed) {
+                    log!("Прочитан и валидирован URL из {}: {}", config_path, trimmed);
+                    return trimmed;
+                } else {
+                    let err_msg = format!(
+                        "Некорректный URL в файле {}: \"{}\".\nБудет использован адрес по умолчанию: {}",
+                        config_path, trimmed, default_url
+                    );
+                    log!("Ошибка валидации URL: {}", err_msg);
+                    show_error_popup("ArmaClientFix Error", &err_msg);
+                }
+            }
+        }
+
+        // Если файл отсутствует или содержимое не прошло валидацию — создаём новый файл со значением по умолчанию
+        if let Ok(mut new_file) = File::create(config_path) {
+            let _ = writeln!(new_file, "{}", default_url);
+            log!(
+                "Создан файл {} со значением по умолчанию: {}",
+                config_path, default_url
+            );
+        } else {
+            log!(
+                "Не удалось создать файл {}, используется значение по умолчанию: {}",
+                config_path, default_url
+            );
+        }
+
+        default_url.to_string()
+    })
+}
+
+// =========================================================================
+// 5. Типы и Константы Libcurl
 // =========================================================================
 
 type CURL = *mut c_void;
@@ -64,7 +166,7 @@ const CURL_PATTERN: &[u8] = &[
 ];
 
 // =========================================================================
-// 3. Сканер памяти (AOB Scan)
+// 6. Сканер памяти (AOB Scan)
 // =========================================================================
 
 fn find_pattern(data: *const u8, size: usize, pattern: &[u8]) -> Option<usize> {
@@ -124,7 +226,7 @@ fn find_curl_easy_setopt() -> Option<*mut c_void> {
 }
 
 // =========================================================================
-// 4. Функция-перехватчик (Detour) с подменой URL
+// 7. Функция-перехватчик (Detour) с подменой URL
 // =========================================================================
 
 unsafe extern "C" fn curl_detour(curl: CURL, option: u32, value: *const c_void) -> i32 {
@@ -143,23 +245,16 @@ unsafe extern "C" fn curl_detour(curl: CURL, option: u32, value: *const c_void) 
                 log!("Перехвачен оригинальный URL: {}", url_str);
 
                 // Подменяем адреса Bohemia Interactive на сторонний/кастомный сервер
+                let target_url = get_target_url();
                 let modified_url = url_str
-                    .replace(
-                        "https://api-ar-id.bistudio.com",
-                        "http://api-arma.strikearena.ru:6122",
-                    )
-                    .replace(
-                        "https://api-ar-game.bistudio.com",
-                        "http://api-arma.strikearena.ru:6122",
-                    )
-                    .replace(
-                        "https://api-ar-gc.bistudio.com",
-                        "http://api-arma.strikearena.ru:6122",
-                    )
-                    .replace(
-                        "https://api-ar-workshop.bistudio.com",
-                        "http://api-arma.strikearena.ru:6122",
-                    );
+                    .replace("https://api-ar-id.bistudio.com", target_url)
+                    .replace("https://api-ar-game.bistudio.com", target_url)
+                    .replace("https://api-ar-gc.bistudio.com", target_url)
+                    .replace("https://api-ar-workshop.bistudio.com", target_url)
+                    .replace("http://api-ar-id.bistudio.com", target_url)
+                    .replace("http://api-ar-game.bistudio.com", target_url)
+                    .replace("http://api-ar-gc.bistudio.com", target_url)
+                    .replace("http://api-ar-workshop.bistudio.com", target_url);
 
                 log!("URL успешно подменен на: {}", modified_url);
 
@@ -180,11 +275,14 @@ unsafe extern "C" fn curl_detour(curl: CURL, option: u32, value: *const c_void) 
 }
 
 // =========================================================================
-// 5. Инициализация MinHook
+// 8. Инициализация MinHook
 // =========================================================================
 
 pub fn init_hook() {
     log!("Запуск инициализации сетевого патча...");
+
+    let target_url = get_target_url();
+    log!("Используемый целевой URL: {}", target_url);
 
     unsafe {
         let target = match find_curl_easy_setopt() {
@@ -218,7 +316,7 @@ pub fn init_hook() {
 }
 
 // =========================================================================
-// 6. Точка входа Windows DLL
+// 9. Точка входа Windows DLL
 // =========================================================================
 
 #[no_mangle]
